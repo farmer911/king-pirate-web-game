@@ -325,6 +325,10 @@ impl DataStore {
                 Amf3Value::Integer(self.id_gen.hid_seq.load(Ordering::SeqCst) as i32),
             ),
             (
+                "item_seq",
+                Amf3Value::Integer(self.id_gen.item_seq.load(Ordering::SeqCst) as i32),
+            ),
+            (
                 "tables",
                 Amf3Value::Array {
                     assoc: tables_map,
@@ -355,6 +359,11 @@ impl DataStore {
         }
         if let Some(hid_next) = root.get_field("hid_seq").and_then(|v| v.as_i64()) {
             self.id_gen.hid_seq.store(hid_next as u64, Ordering::SeqCst);
+        }
+        if let Some(item_next) = root.get_field("item_seq").and_then(|v| v.as_i64()) {
+            self.id_gen
+                .item_seq
+                .store(item_next as u64, Ordering::SeqCst);
         }
         let mut total_rows = 0usize;
         if let Some(Amf3Value::Array { assoc: tmap, .. }) = root.get_field("tables") {

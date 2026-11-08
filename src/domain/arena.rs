@@ -34,9 +34,18 @@ pub fn challenge_arena_opponent(
         let _ = challenger.add_prestige(20);
     }
 
+    let fight_ret = result.to_amf3();
     Ok(Amf3Value::assoc_map([
         ("ret", Amf3Value::String("ok".to_string())),
         ("appraisal", Amf3Value::String(result.appraisal.to_string())),
         ("position", Amf3Value::Integer(*challenger_pos as i32)),
+        ("fightRet", fight_ret.clone()),
+        (
+            "atk",
+            Amf3Value::assoc_map([
+                ("fightRet", fight_ret),
+                ("appraisal", Amf3Value::String(result.appraisal.to_string())),
+            ]),
+        ),
     ]))
 }

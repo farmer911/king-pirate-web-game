@@ -118,8 +118,9 @@ s = rep(s, '''               this.addXml(_loc6_.toLowerCase(),_loc4_.content);
                _loc4_.setContent(null,false);''', '''               this.filePool[_loc6_.toLowerCase()] = _loc4_;''')
 files['game.manager.com.XmlReader'] = s
 
-# 3. SkillAndBuffXMLManager: skill.xml indexed as text, one <skill/> parsed per lookup.
+# 3. SkillAndBuffXMLManager: skill.xml indexed as text on first lookup, buffer.xml parsed on first buff lookup.
 s = rd('game/data/skill/SkillAndBuffXMLManager.as')
+s = s.replace('int(_buff.children().length())', '_buff.children().length()')
 s = rep(s, '''         var _loc2_:int = _buff.children().length();
          var _loc4_:int = 0;
          while(_loc4_ < _loc2_)
@@ -136,21 +137,53 @@ s = rep(s, '''      private static var skillMap:Object;
       private static var _skillSrc:String;
 
       private static var _skillIdx:Object;
+
+      private static var _skillLazy:Boolean = false;
+
+      private static var _buffLazy:Boolean = false;
 ''')
 s = rep(s, '''         if(_skill == null)
-''', '''         if(_skill == null && _skillSrc == null)
+''', '''         if(_skill == null && _skillSrc == null && !_skillLazy)
 ''')
+s = rep(s, '''         if(_buff == null)
+         {''', '''         if(_buff == null && _buffLazy)
+         {
+            _buffLazy = false;
+            iniBuff(XmlManager.buffer);
+         }
+         if(_buff == null)
+         {''')
+s = rep(s, '''      public function get buff() : XML
+      {
+         return _buff;''', '''      public function get buff() : XML
+      {
+         if(_buff == null && _buffLazy)
+         {
+            _buffLazy = false;
+            iniBuff(XmlManager.buffer);
+         }
+         return _buff;''')
 s = rep(s, '''            _loc2_ = skillMap[param1];''', '''            _loc2_ = skillNode(param1);''')
 s = rep(s, '''      public function get skill() : XML
       {
          return _skill;''', '''      public function get skill() : XML
       {
-         if(_skill == null && _skillSrc != null)
+         if(_skill == null && (_skillSrc != null || _skillLazy))
          {
             _skill = XmlManager.skill;
          }
          return _skill;''')
-s = rep(s, '''      public static function iniBuff(param1:XML) : void''', '''      public static function iniSkillRaw(param1:String) : void
+s = rep(s, '''      public static function iniBuff(param1:XML) : void''', '''      public static function iniBuffLazy() : void
+      {
+         _buffLazy = true;
+      }
+
+      public static function iniSkillLazy() : void
+      {
+         _skillLazy = true;
+      }
+
+      public static function iniSkillRaw(param1:String) : void
       {
          var _loc3_:int = 0;
          var _loc4_:int = 0;
@@ -170,6 +203,20 @@ s = rep(s, '''      public static function iniBuff(param1:XML) : void''', '''   
       private static function skillNode(param1:uint) : XML
       {
          var _loc3_:Array = null;
+         var _loc4_:String = null;
+         if(_skillLazy)
+         {
+            _skillLazy = false;
+            _loc4_ = XmlManager.getRawXml("skill");
+            if(_loc4_ != null)
+            {
+               iniSkillRaw(_loc4_);
+            }
+            else
+            {
+               iniSkill(XmlManager.skill);
+            }
+         }
          var _loc2_:XML = skillMap[param1];
          if(_loc2_ == null && _skillIdx != null)
          {
@@ -190,6 +237,7 @@ files['game.data.skill.SkillAndBuffXMLManager'] = s
 
 # 4. HeroDataUtil: O(n^2) loops hoisted; startup monster templates merged per htid on first lookup.
 s = rd('game/data/group/HeroDataUtil.as')
+s = s.replace('int(_loc2_.children().length())', '_loc2_.children().length()')
 s = rep(s, '''         var _loc5_:XML = null;
          if(XmlManager.zhuanzhiConf)
          {
@@ -232,7 +280,7 @@ s = rep(s, '''         var _loc2_:XML = XmlManager.rebirth;
 s = rep(s, '_map[param1]', 'mapGet(param1)', 13)
 s = rep(s, '            if(_map[_loc5_] == null)', '            if(mapGet(_loc5_) == null)')
 s = rep(s, '''         var _loc2_:uint = uint(_materialToHtidMap[param1]);
-''', '''         if(_monOrder != null && param1 == "")
+''', '''         if((_monOrder != null || _monLazy) && param1 == "")
          {
             ensureAllMonsters();
          }
@@ -252,6 +300,8 @@ s = rep(s, '''      public static var monstersHash:Object;
       private static var _monOrder:Array;
 
       private static var _monAction:Object;
+
+      private static var _monLazy:Boolean = false;
 ''')
 s = rep(s, '''      public static function initMonsterDictionaryData(''', '''      private static function indexRaw(param1:String, param2:String, param3:Boolean, param4:Array) : Object
       {
@@ -281,6 +331,31 @@ s = rep(s, '''      public static function initMonsterDictionaryData(''', '''   
             _loc10_ = param1.indexOf(param2,_loc6_);
          }
          return _loc5_;
+      }
+
+      public static function initMonsterDictionaryLazy() : void
+      {
+         _monLazy = true;
+      }
+
+      private static function ensureMonsterIndex() : void
+      {
+         var _loc1_:String = null;
+         var _loc2_:String = null;
+         if(_monLazy)
+         {
+            _monLazy = false;
+            _loc1_ = XmlManager.getRawXml("monster_teml_copyNeedNot");
+            _loc2_ = XmlManager.getRawXml("monsters");
+            if(_loc1_ != null && _loc2_ != null)
+            {
+               initMonsterDictionaryRaw(_loc1_,_loc2_);
+            }
+            else
+            {
+               initMonsterDictionaryData(XmlManager.monstersTemplete,XmlManager.monstersData);
+            }
+         }
       }
 
       public static function initMonsterDictionaryRaw(param1:String, param2:String) : void
@@ -327,6 +402,7 @@ s = rep(s, '''      public static function initMonsterDictionaryData(''', '''   
 
       private static function mapGet(param1:*) : XML
       {
+         ensureMonsterIndex();
          var _loc2_:XML = _map[param1];
          if(_loc2_ == null && _monIdx != null)
          {
@@ -337,8 +413,13 @@ s = rep(s, '''      public static function initMonsterDictionaryData(''', '''   
 
       private static function ensureAllMonsters() : void
       {
+         ensureMonsterIndex();
          var _loc2_:String = null;
          var _loc1_:Array = _monOrder;
+         if(_loc1_ == null)
+         {
+            return;
+         }
          _monOrder = null;
          for each(_loc2_ in _loc1_)
          {
@@ -382,27 +463,12 @@ for fn in ('getHerosByCamp(param1:int, param2:int) : Array', 'getHerosByHeroTemp
 assert s.count('ensure();') == 3, s.count('ensure();')
 files['game.xmlParsers.pretigeHero.PrestigeHerosManager'] = s
 
-# 6. main: startup reads skill and monster templates as text.
+# 6. main: startup defers skill, buff, and monster template decompression/indexing until first use.
 s = rd('main.as')
-s = rep(s, '         SkillAndBuffXMLManager.iniSkill(XmlManager.skill);', '''         var _kpRaw:String = XmlManager.getRawXml("skill");
-         if(_kpRaw != null)
-         {
-            SkillAndBuffXMLManager.iniSkillRaw(_kpRaw);
-         }
-         else
-         {
-            SkillAndBuffXMLManager.iniSkill(XmlManager.skill);
-         }''')
-s = rep(s, '         HeroDataUtil.initMonsterDictionaryData(XmlManager.monstersTemplete,XmlManager.monstersData);', '''         var _kpTmpl:String = XmlManager.getRawXml("monster_teml_copyNeedNot");
-         var _kpMon:String = XmlManager.getRawXml("monsters");
-         if(_kpTmpl != null && _kpMon != null)
-         {
-            HeroDataUtil.initMonsterDictionaryRaw(_kpTmpl,_kpMon);
-         }
-         else
-         {
-            HeroDataUtil.initMonsterDictionaryData(XmlManager.monstersTemplete,XmlManager.monstersData);
-         }''')
+s = rep(s, '         AppFacade.instance.startUp(this);', '         AppFacade["instance"].startUp(this);')
+s = rep(s, '         SkillAndBuffXMLManager.iniSkill(XmlManager.skill);', '         SkillAndBuffXMLManager.iniSkillLazy();')
+s = rep(s, '         SkillAndBuffXMLManager.iniBuff(XmlManager.buffer);', '         SkillAndBuffXMLManager.iniBuffLazy();')
+s = rep(s, '         HeroDataUtil.initMonsterDictionaryData(XmlManager.monstersTemplete,XmlManager.monstersData);', '         HeroDataUtil.initMonsterDictionaryLazy();')
 if TRACE:
     s = trace_lines(s, '      private function initXML() : void', 'KPM')
 files['main'] = s
@@ -419,6 +485,7 @@ files['mmo.utils.dataLoader.loadTypes.MonsterXmlLoader'] = s
 
 if TRACE:
     s = rd('game/ui/uiloader/UIloader.as')
+    s = rep(s, '         AppFacade.instance.registerMediator(new LoaderMediator(this));', '         AppFacade["instance"].registerMediator(new LoaderMediator(this));')
     s = trace_lines(s, '      private function onEnterFrameHandler(param1:Event) : void', 'KPT')
     files['game.ui.uiloader.UIloader'] = s
 

@@ -148,6 +148,14 @@ impl FormationGrid {
             .sum()
     }
 
+    pub fn total_max_hp(&self) -> i64 {
+        self.slots
+            .iter()
+            .filter_map(|s| s.as_ref())
+            .map(|h| h.max_hp.max(0) as i64)
+            .sum()
+    }
+
     /// Mirrors `CFormation::getFirstSameCol` (`battle-dwarf-clean.hpp:314`):
     /// searches the attacker's column (`pos % 3`) front-to-back first, then falls back to any alive slot.
     pub fn find_target_slot(&self, attacker_pos: usize) -> Option<usize> {
@@ -187,6 +195,8 @@ pub struct ActionRecord {
 pub struct BattleResult {
     /// Appraisal code: `'A'` (decisive win), `'B'` (standard win), `'E'` (defeat), `'F'` (timeout draw).
     pub appraisal: &'static str,
+    /// Full 9-tier appraisal (`'SSS'|'SS'|'S'|'A'|'B'|'C'|'D'|'E'|'F'`) from `CManager::calcAppraisal` (`0x4407d8`).
+    pub legacy_appraisal: &'static str,
     pub winner_uid: u32,
     pub total_rounds: u32,
     pub team1_remaining_hp: i64,
@@ -195,50 +205,117 @@ pub struct BattleResult {
 }
 
 impl BattleResult {
-    /// Convert combat outcome to `Amf3Value` for client replay (`CActionRecord::toAMF`, `L365`).
+    /// Convert combat outcome to `Amf3Value` for client replay (`_ZN13CActionRecord5toAMFEv` `0x4094e4`,
+    /// `_ZN15CReactionRecord5toAMFEv` `0x43d728`, `_ZN11CBaseRecord5toAMFEv` `0x40e118` in
+    /// `legacy-ref/battle/bin/battle`, REA `ev_7b0bbadc8154acb456fc95d3fcd82fe766753da2cb8eb339f7ff0caaeba74688`).
     pub fn to_amf3(&self) -> Amf3Value {
         let battle_actions: Vec<Amf3Value> = self
             .actions
             .iter()
             .map(|act| {
+                let primary_defender = act
+                    .reactions
+                    .first()
+                    .map(|r| r.defender_hid as i32)
+                    .unwrap_or(0);
                 let react_list: Vec<Amf3Value> = act
                     .reactions
                     .iter()
                     .map(|r| {
+                        let dmg_entry = Amf3Value::assoc_map([
+                            ("damageType", Amf3Value::Integer(1)),
+                            ("damageValue", Amf3Value::Integer(r.damage)),
+                        ]);
                         Amf3Value::assoc_map([
                             ("defender", Amf3Value::Integer(r.defender_hid as i32)),
                             ("reaction", Amf3Value::Integer(r.reaction_id as i32)),
                             ("fatal", Amf3Value::Bool(r.fatal)),
                             ("damage", Amf3Value::Integer(r.damage)),
+                            ("arrDamage", Amf3Value::dense_list([dmg_entry])),
                             ("rage", Amf3Value::Integer(r.defender_rage_after)),
+                            ("enBuffer", Amf3Value::dense_list([])),
+                            ("deBuffer", Amf3Value::dense_list([])),
+                            ("imBuffer", Amf3Value::dense_list([])),
+                            ("buffer", Amf3Value::dense_list([])),
                         ])
                     })
                     .collect();
                 Amf3Value::assoc_map([
                     ("round", Amf3Value::Integer(act.round as i32)),
                     ("attacker", Amf3Value::Integer(act.attacker_hid as i32)),
+                    ("defender", Amf3Value::Integer(primary_defender)),
+                    ("action", Amf3Value::Integer(act.skill_id as i32)),
                     ("skill", Amf3Value::Integer(act.skill_id as i32)),
                     ("rage", Amf3Value::Integer(act.attacker_rage_after)),
                     ("arrReaction", Amf3Value::dense_list(react_list)),
+                    ("arrChild", Amf3Value::dense_list([])),
+                    ("enBuffer", Amf3Value::dense_list([])),
+                    ("deBuffer", Amf3Value::dense_list([])),
+                    ("imBuffer", Amf3Value::dense_list([])),
+                    ("buffer", Amf3Value::dense_list([])),
                 ])
             })
             .collect();
 
         Amf3Value::assoc_map([
             ("appraisal", Amf3Value::String(self.appraisal.to_string())),
+            (
+                "legacy_appraisal",
+                Amf3Value::String(self.legacy_appraisal.to_string()),
+            ),
             ("uid1", Amf3Value::Integer(self.winner_uid as i32)),
             ("battle", Amf3Value::dense_list(battle_actions)),
         ])
     }
 }
 
-/// Compute `CSkill::getPhysicalDamage(CHero *, CHero *)` (`battle-dwarf-clean.hpp:257`).
+/// Compute `CManager::calcAppraisal(uint32_t round)` (`legacy-ref/battle/bin/battle:0x4407d8..0x441180`,
+/// REA `ev_7b0bbadc8154acb456fc95d3fcd82fe766753da2cb8eb339f7ff0caaeba74688`).
+#[inline]
+pub fn calc_legacy_appraisal(
+    win_team_id: u8,
+    round: u32,
+    total_max_hp: i64,
+    total_curr_hp: i64,
+) -> &'static str {
+    if win_team_id == 0 {
+        return "E";
+    }
+    if win_team_id == 2 {
+        return "F";
+    }
+    let cost = if total_max_hp > 0 {
+        ((total_max_hp - total_curr_hp).max(0) * 100) / total_max_hp
+    } else {
+        100
+    };
+    if round <= 4 || cost <= 5 {
+        "SSS"
+    } else if round <= 6 || cost <= 10 {
+        "SS"
+    } else if round <= 8 || cost <= 15 {
+        "S"
+    } else if round <= 9 || cost <= 20 {
+        "A"
+    } else if round <= 10 || cost <= 30 {
+        "B"
+    } else if round <= 11 || cost <= 40 {
+        "C"
+    } else {
+        "D"
+    }
+}
+
+/// Compute `CSkill::getPhysicalDamage(CHero *, CHero *)` (`legacy-ref/battle/bin/battle:0x42e5be..0x42e808`,
+/// `.rodata` `0x4edbc0 = 0.08`, REA `ev_7b0bbadc8154acb456fc95d3fcd82fe766753da2cb8eb339f7ff0caaeba74688`).
 #[inline]
 pub fn compute_skill_damage(attacker: &HeroUnit, defender: &HeroUnit, skill: &RawSkill) -> i32 {
     if defender.invincible {
         return 1;
     }
-    let base_diff = (attacker.physical_attack_base - defender.physical_defend_base).max(1);
+    let raw_diff = attacker.physical_attack_base - defender.physical_defend_base;
+    let min_floor = (((attacker.physical_attack_base as i64) * 8) / 100).max(1) as i32;
+    let base_diff = raw_diff.max(min_floor);
     let scaled = ((base_diff as i64) * (skill.damage_rate_bp as i64)) / 10_000;
     let total = scaled + (attacker.absolute_attack - defender.absolute_defend).max(0) as i64;
     total.max(1) as i32
@@ -300,19 +377,24 @@ pub fn execute_battle_do_hero(
 
     let t1_alive = team1.alive_count();
     let t2_alive = team2.alive_count();
-    let (appraisal, winner_uid) = if t2_alive == 0 {
-        ("A", team1.uid)
+    let total_rounds = round.saturating_sub(1).clamp(1, MAX_BATTLE_ROUNDS);
+    let t1_max_hp = team1.total_max_hp();
+    let t1_rem_hp = team1.total_remaining_hp();
+    let (appraisal, win_team_id, winner_uid) = if t2_alive == 0 {
+        ("A", 1u8, team1.uid)
     } else if t1_alive == 0 {
-        ("E", team2.uid)
+        ("E", 2u8, team2.uid)
     } else {
-        ("F", team2.uid)
+        ("F", 0u8, team2.uid)
     };
+    let legacy_appraisal = calc_legacy_appraisal(win_team_id, total_rounds, t1_max_hp, t1_rem_hp);
 
     BattleResult {
         appraisal,
+        legacy_appraisal,
         winner_uid,
-        total_rounds: round.min(MAX_BATTLE_ROUNDS),
-        team1_remaining_hp: team1.total_remaining_hp(),
+        total_rounds,
+        team1_remaining_hp: t1_rem_hp,
         team2_remaining_hp: team2.total_remaining_hp(),
         actions,
     }
@@ -407,5 +489,64 @@ mod tests {
 
         let amf = result.to_amf3();
         assert_eq!(amf.get_field("appraisal").and_then(|v| v.as_str()), Some("A"));
+    }
+
+    #[test]
+    fn test_rea_battle_binary_damage_floor_and_amf_schema() {
+        let store = StaticBtstore::new_baseline();
+        let s1 = store.get_skill(1).expect("skill 1 missing");
+        let mut atk = HeroUnit::new_basic(101, 1, 0, 10, 1000, 500, 100);
+        atk.absolute_attack = 0;
+        let def = HeroUnit::new_basic(201, 2, 0, 10, 1000, 100, 600);
+        // `CSkill::getPhysicalDamage` (`legacy-ref/battle/bin/battle:0x42e5be..0x42e808`,
+        // `.rodata` `0x4edbc0 = 0.08`, REA `ev_7b0bbadc8154acb456fc95d3fcd82fe766753da2cb8eb339f7ff0caaeba74688`):
+        // When `atk - def < atk * 0.08`, minimum physical damage before ratio is `int(500 * 0.08) = 40`.
+        assert_eq!(compute_skill_damage(&atk, &def, s1), 40);
+
+        let mut team1 = FormationGrid::new(20001, 10001);
+        let mut team2 = FormationGrid::new(20002, 10002);
+        team1.set_hero(0, atk);
+        team2.set_hero(0, HeroUnit::new_basic(201, 2, 0, 1, 100, 50, 20));
+        let res = execute_battle_do_hero(team1, team2, &store);
+        let amf = res.to_amf3();
+        let battle_arr = match amf.get_field("battle") {
+            Some(Amf3Value::Array { dense, .. }) => dense,
+            _ => panic!("missing battle array"),
+        };
+        let first_act = &battle_arr[0];
+        // `_ZN13CActionRecord5toAMFEv` (`0x4094e4`) & `_ZN11CBaseRecord5toAMFEv` (`0x40e118`):
+        assert_eq!(first_act.get_field("action").and_then(|v| v.as_i64()), Some(1));
+        assert_eq!(first_act.get_field("defender").and_then(|v| v.as_i64()), Some(201));
+        assert!(first_act.get_field("arrChild").is_some());
+        assert!(first_act.get_field("enBuffer").is_some());
+        assert!(first_act.get_field("deBuffer").is_some());
+        assert!(first_act.get_field("imBuffer").is_some());
+        assert!(first_act.get_field("buffer").is_some());
+        let first_react = match first_act.get_field("arrReaction") {
+            Some(Amf3Value::Array { dense, .. }) => &dense[0],
+            _ => panic!("missing arrReaction"),
+        };
+        // `_ZN15CReactionRecord5toAMFEv` (`0x43d728`): `arrDamage` array of `{damageType, damageValue}`.
+        let first_dmg = match first_react.get_field("arrDamage") {
+            Some(Amf3Value::Array { dense, .. }) => &dense[0],
+            _ => panic!("missing arrDamage"),
+        };
+        assert_eq!(first_dmg.get_field("damageType").and_then(|v| v.as_i64()), Some(1));
+        assert!(first_dmg.get_field("damageValue").and_then(|v| v.as_i64()).unwrap_or(0) > 0);
+
+        // `_ZN8CManager13calcAppraisalEj` (`0x4407d8..0x441180`):
+        assert_eq!(calc_legacy_appraisal(0, 30, 1000, 500), "E");
+        assert_eq!(calc_legacy_appraisal(2, 3, 1000, 0), "F");
+        assert_eq!(calc_legacy_appraisal(1, 2, 1000, 500), "SSS");
+        assert_eq!(calc_legacy_appraisal(1, 5, 1000, 920), "SS");
+        assert_eq!(calc_legacy_appraisal(1, 7, 1000, 880), "S");
+        assert_eq!(calc_legacy_appraisal(1, 9, 1000, 820), "A");
+        assert_eq!(calc_legacy_appraisal(1, 10, 1000, 750), "B");
+        assert_eq!(calc_legacy_appraisal(1, 11, 1000, 650), "C");
+        assert_eq!(calc_legacy_appraisal(1, 12, 1000, 500), "D");
+        assert_eq!(
+            amf.get_field("legacy_appraisal").and_then(|v| v.as_str()),
+            Some("SSS")
+        );
     }
 }

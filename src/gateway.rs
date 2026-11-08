@@ -63,7 +63,21 @@ pub fn classify_method(clazz: &str, method: &str) -> Option<MethodAccessTier> {
         Some(MethodAccessTier::ExcludeConnect)
     } else if listed(EXCLUDE_LOGIN_METHODS) {
         Some(MethodAccessTier::ExcludeLogin)
-    } else if listed(PUBLIC_METHODS) {
+    } else if listed(PUBLIC_METHODS)
+        || (clazz == "team"
+            && (matches!(
+                method,
+                "enter"
+                    | "leave"
+                    | "start"
+                    | "quit"
+                    | "kick"
+                    | "adjust"
+                    | "dismiss"
+                    | "setAutoStart"
+            ) || method.starts_with("excute.")))
+    {
+        // `team.*` is handled directly by the C++ `lcserver` daemon (`legacy-ref/lcserver/conf/game20002.xml:88, 174-182`).
         Some(MethodAccessTier::PublicRequireUid)
     } else {
         None
@@ -78,7 +92,7 @@ pub fn authorize_rpc_call<'a>(
     let Some((clazz, method)) = method_full.split_once('.') else {
         return Err("close: malformed method name");
     };
-    if method.contains('.') {
+    if method.contains('.') && !(clazz == "team" && method.starts_with("excute.")) {
         return Err("close: invalid method segments");
     }
     let Some(tier) = classify_method(clazz, method) else {
@@ -181,6 +195,45 @@ pub fn encode_babeltime_response_with_modify(
         ("time", Amf3Value::Integer(now_unix)),
         ("token", Amf3Value::String(token)),
         ("ret", Amf3Value::dense_list(ret_items)),
+    ]);
+    encode_framed_packet(&outer, crate::protocol::FLAG_UNWRAP_RET)
+}
+
+/// Encode a `BabelTimeSocket` server-push frame (`flag = 0`) matching `lcserver` push callbacks
+/// such as `town.addPlayer` (`legacy-ref/lcserver/conf/game20002.xml:151`,
+/// `tests/fixtures/sessions/2026-11-06-login-create-character-enter-town.log:188`).
+pub fn encode_server_push(callback_name: &str, ret_val: Amf3Value) -> Vec<u8> {
+    let payload = Amf3Value::assoc_map([
+        ("err", Amf3Value::String("ok".to_string())),
+        (
+            "callback",
+            Amf3Value::assoc_map([(
+                "callbackName",
+                Amf3Value::String(callback_name.to_string()),
+            )]),
+        ),
+        ("ret", ret_val),
+    ]);
+    encode_framed_packet(&payload, 0)
+}
+
+/// Encode an empty `BabelTimeSocket` acknowledgement packet (`ret = []`) for `lcserver` movement
+/// calls (`town.move`) where the client's callback (`re.town.move`) is `<move_fail_callback>`
+/// (`legacy-ref/lcserver/conf/game20002.xml:150-154`) and must not be invoked on a valid move.
+pub fn encode_babeltime_empty_ack(req_val: &Amf3Value, now_unix: i32) -> Vec<u8> {
+    let token = req_val
+        .get_field("token")
+        .and_then(|v| {
+            v.as_str()
+                .map(|s| s.to_string())
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        })
+        .unwrap_or_else(|| "0".to_string());
+    let outer = Amf3Value::assoc_map([
+        ("err", Amf3Value::String("ok".to_string())),
+        ("time", Amf3Value::Integer(now_unix)),
+        ("token", Amf3Value::String(token)),
+        ("ret", Amf3Value::dense_list([])),
     ]);
     encode_framed_packet(&outer, crate::protocol::FLAG_UNWRAP_RET)
 }
@@ -372,7 +425,7 @@ pub fn handle_http_stream(stream: &mut TcpStream, assets_root: &Path) -> std::io
     handle_http_stream_with_store(stream, assets_root, None, None)
 }
 
-/// Handle a single HTTP request on `:8081`, serving both the Legacy Web Portal (`t9-rxhzw-web`)
+/// Handle HTTP/1.1 keep-alive requests on `:8081`, serving both the Legacy Web Portal (`t9-rxhzw-web`)
 /// backed by `DataStore` (`t_account`, `t_server`, `t_user`, `t_hero`) and static client assets (`/T9NuoYa/*`).
 pub fn handle_http_stream_with_store(
     stream: &mut TcpStream,
@@ -380,163 +433,233 @@ pub fn handle_http_stream_with_store(
     store: Option<&crate::data::DataStore>,
     persist_path: Option<&Path>,
 ) -> std::io::Result<()> {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
     let mut buf = Vec::with_capacity(8192);
     let mut chunk = [0u8; 4096];
-    let n = stream.read(&mut chunk)?;
-    if n == 0 {
-        return Ok(());
-    }
-    buf.extend_from_slice(&chunk[..n]);
 
-    if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+    loop {
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 65536 {
+            let n = match stream.read(&mut chunk) {
+                Ok(0) => return Ok(()),
+                Ok(n) => n,
+                Err(_) => return Ok(()),
+            };
+            buf.extend_from_slice(&chunk[..n]);
+        }
+
+        let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return Ok(());
+        };
         let body_start = hdr_end + 4;
-        let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
-        let content_len = hdr_str
-            .lines()
-            .find_map(|line| {
-                let lower = line.to_ascii_lowercase();
-                if lower.starts_with("content-length:") {
-                    line.split_once(':')
-                        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(0);
-        while buf.len() < body_start + content_len && buf.len() < 65536 {
-            let m = stream.read(&mut chunk)?;
-            if m == 0 {
-                break;
-            }
+        let content_len = {
+            let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
+            hdr_str
+                .lines()
+                .find_map(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    if lower.starts_with("content-length:") {
+                        line.split_once(':')
+                            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0)
+        };
+        let req_total_len = body_start + content_len;
+        while buf.len() < req_total_len && buf.len() < 65536 {
+            let m = match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(m) => m,
+                Err(_) => break,
+            };
             buf.extend_from_slice(&chunk[..m]);
         }
-    }
+        let drain_len = req_total_len.min(buf.len());
+        let req_bytes: Vec<u8> = buf.drain(..drain_len).collect();
+        let req_str = String::from_utf8_lossy(&req_bytes);
+        let (headers_part, body_part) = req_str.split_once("\r\n\r\n").unwrap_or((&req_str, ""));
+        let first_line = headers_part.lines().next().unwrap_or("");
+        let mut parts = first_line.split_whitespace();
+        let method = parts.next().unwrap_or("GET");
+        let raw_target = parts.next().unwrap_or("/");
+        let (clean_path, query_str) = raw_target.split_once('?').unwrap_or((raw_target, ""));
+        let wants_close = headers_part.lines().any(|line| {
+            line.split_once(':').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("connection")
+                    && v.trim().eq_ignore_ascii_case("close")
+            })
+        });
+        let conn_hdr = if wants_close { "close" } else { "keep-alive" };
 
-    let req_str = String::from_utf8_lossy(&buf);
-    let (headers_part, body_part) = req_str.split_once("\r\n\r\n").unwrap_or((&req_str, ""));
-    let first_line = headers_part.lines().next().unwrap_or("");
-    let mut parts = first_line.split_whitespace();
-    let method = parts.next().unwrap_or("GET");
-    let raw_target = parts.next().unwrap_or("/");
-    let (clean_path, query_str) = raw_target.split_once('?').unwrap_or((raw_target, ""));
-
-    if clean_path.contains("..") {
-        let resp = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden";
-        stream.write_all(resp)?;
-        return stream.flush();
-    }
-
-    if clean_path == "/crossdomain.xml" {
-        let xml = &FLASH_POLICY_RESPONSE[..FLASH_POLICY_RESPONSE.len() - 1];
-        let hdr = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/xml; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
-            xml.len()
-        );
-        stream.write_all(hdr.as_bytes())?;
-        if method != "HEAD" {
-            stream.write_all(xml)?;
-        }
-        return stream.flush();
-    }
-
-    if let Some(st) = store {
-        if let Some(portal_resp) = crate::portal::try_handle_portal_route(
-            method,
-            clean_path,
-            query_str,
-            headers_part,
-            body_part,
-            st,
-            persist_path,
-        ) {
-            let mut hdr = format!(
-                "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store, no-cache, must-revalidate, max-age=0\r\nPragma: no-cache\r\nConnection: close\r\n",
-                portal_resp.status_line,
-                portal_resp.content_type,
-                portal_resp.body.len()
-            );
-            for extra in &portal_resp.extra_headers {
-                hdr.push_str(extra);
-                hdr.push_str("\r\n");
-            }
-            hdr.push_str("\r\n");
-            stream.write_all(hdr.as_bytes())?;
-            if method != "HEAD" && !portal_resp.body.is_empty() {
-                stream.write_all(&portal_resp.body)?;
-            }
+        if clean_path.contains("..") {
+            let resp =
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden";
+            stream.write_all(resp)?;
             return stream.flush();
         }
-    }
 
-    if clean_path == "/" || clean_path == "/play.html" {
-        let query = if query_str.is_empty() {
-            "sid=202621270"
+        if clean_path == "/crossdomain.xml" {
+            let xml = &FLASH_POLICY_RESPONSE[..FLASH_POLICY_RESPONSE.len() - 1];
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/xml; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: {conn_hdr}\r\n\r\n",
+                xml.len()
+            );
+            stream.write_all(hdr.as_bytes())?;
+            if method != "HEAD" {
+                stream.write_all(xml)?;
+            }
+            stream.flush()?;
+            if wants_close {
+                return Ok(());
+            }
+            continue;
+        }
+
+        if let Some(st) = store {
+            if let Some(portal_resp) = crate::portal::try_handle_portal_route(
+                method,
+                clean_path,
+                query_str,
+                headers_part,
+                body_part,
+                st,
+                persist_path,
+            ) {
+                let mut hdr = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store, no-cache, must-revalidate, max-age=0\r\nPragma: no-cache\r\nConnection: {conn_hdr}\r\n",
+                    portal_resp.status_line,
+                    portal_resp.content_type,
+                    portal_resp.body.len()
+                );
+                for extra in &portal_resp.extra_headers {
+                    hdr.push_str(extra);
+                    hdr.push_str("\r\n");
+                }
+                hdr.push_str("\r\n");
+                stream.write_all(hdr.as_bytes())?;
+                if method != "HEAD" && !portal_resp.body.is_empty() {
+                    stream.write_all(&portal_resp.body)?;
+                }
+                stream.flush()?;
+                if wants_close {
+                    return Ok(());
+                }
+                continue;
+            }
+        }
+
+        if clean_path == "/" || clean_path == "/play.html" {
+            let query = if query_str.is_empty() {
+                "sid=202621270"
+            } else {
+                query_str
+            };
+            let loc = format!("/T9NuoYa/T9NuoYa.html?{}", query);
+            let hdr = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: {conn_hdr}\r\n\r\n",
+                loc
+            );
+            stream.write_all(hdr.as_bytes())?;
+            stream.flush()?;
+            if wants_close {
+                return Ok(());
+            }
+            continue;
+        }
+
+        let rel_path = clean_path.trim_start_matches('/');
+        if rel_path.to_ascii_lowercase().ends_with(".php") {
+            let body = b"Not Found";
+            let hdr = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: {conn_hdr}\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(hdr.as_bytes())?;
+            if method != "HEAD" {
+                stream.write_all(body)?;
+            }
+            stream.flush()?;
+            if wants_close {
+                return Ok(());
+            }
+            continue;
+        }
+        let mut full_path = assets_root.join(rel_path);
+        if full_path.is_file() && rel_path.ends_with(".swf") {
+            if let Ok(meta) = std::fs::metadata(&full_path) {
+                if meta.len() < 1024 {
+                    if rel_path.ends_with("ScoreChangeGoods.swf") {
+                        if let Some(parent) = full_path.parent() {
+                            let alt = parent.join("ChangeGoods.swf");
+                            if alt.is_file() {
+                                full_path = alt;
+                            }
+                        }
+                    } else if rel_path.ends_with("BlackMarketModule.swf") {
+                        if let Some(parent) = full_path.parent() {
+                            let alt = parent.join("PreferenceShopModule.swf");
+                            if alt.is_file() {
+                                full_path = alt;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !full_path.is_file() {
+            let body = b"Not Found";
+            let hdr = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(hdr.as_bytes())?;
+            if method != "HEAD" {
+                stream.write_all(body)?;
+            }
+            stream.flush()?;
+            if wants_close {
+                return Ok(());
+            }
+            continue;
+        }
+
+        let mime = mime_type_for_path(rel_path);
+        let cache_ctrl = if rel_path.starts_with("portal/") {
+            "no-store, no-cache, must-revalidate, max-age=0"
         } else {
-            query_str
+            "no-cache"
         };
-        let loc = format!("/T9NuoYa/T9NuoYa.html?{}", query);
+        let etag = asset_etag(&std::fs::metadata(&full_path)?);
+        if is_not_modified(headers_part, &etag) {
+            let hdr = format!(
+                "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nCache-Control: {cache_ctrl}\r\nAccess-Control-Allow-Origin: *\r\nConnection: {conn_hdr}\r\n\r\n"
+            );
+            stream.write_all(hdr.as_bytes())?;
+            stream.flush()?;
+            if wants_close {
+                return Ok(());
+            }
+            continue;
+        }
+        let content = std::fs::read(&full_path)?;
         let hdr = format!(
-            "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            loc
-        );
-        stream.write_all(hdr.as_bytes())?;
-        return stream.flush();
-    }
-
-    let rel_path = clean_path.trim_start_matches('/');
-    if rel_path.to_ascii_lowercase().ends_with(".php") {
-        let body = b"Not Found";
-        let hdr = format!(
-            "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-            body.len()
+            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: {}\r\nETag: {}\r\nConnection: {conn_hdr}\r\n\r\n",
+            mime,
+            content.len(),
+            cache_ctrl,
+            etag
         );
         stream.write_all(hdr.as_bytes())?;
         if method != "HEAD" {
-            stream.write_all(body)?;
+            stream.write_all(&content)?;
         }
-        return stream.flush();
-    }
-    let full_path = assets_root.join(rel_path);
-    if !full_path.is_file() {
-        let body = b"Not Found";
-        let hdr = format!(
-            "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        stream.write_all(hdr.as_bytes())?;
-        if method != "HEAD" {
-            stream.write_all(body)?;
+        stream.flush()?;
+        if wants_close {
+            return Ok(());
         }
-        return stream.flush();
     }
-
-    let mime = mime_type_for_path(rel_path);
-    let cache_ctrl = if rel_path.starts_with("portal/") {
-        "no-store, no-cache, must-revalidate, max-age=0"
-    } else {
-        "public, max-age=3600"
-    };
-    let etag = asset_etag(&std::fs::metadata(&full_path)?);
-    if is_not_modified(headers_part, &etag) {
-        let hdr = format!(
-            "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nCache-Control: {cache_ctrl}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
-        );
-        stream.write_all(hdr.as_bytes())?;
-        return stream.flush();
-    }
-    let content = std::fs::read(&full_path)?;
-    let hdr = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: {}\r\nETag: {}\r\nConnection: close\r\n\r\n",
-        mime,
-        content.len(),
-        cache_ctrl,
-        etag
-    );
-    stream.write_all(hdr.as_bytes())?;
-    if method != "HEAD" {
-        stream.write_all(&content)?;
-    }
-    stream.flush()
 }
 
 /// Validator for static assets: size and modification time, so an expired cache entry is

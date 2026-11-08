@@ -456,4 +456,84 @@ mod tests {
         }
         assert_no_junk_files(Path::new("client-assets"));
     }
+
+    #[test]
+    fn test_graphify_god_node_and_rea_mcp_enforcement() {
+        use std::fs;
+        use std::path::Path;
+
+        // 1. Core rule (`00-core.md`) must mandate graphify god-node / node-window reading and rea MCP
+        let core_rule =
+            fs::read_to_string(".agents/rules/00-core.md").expect("00-core.md must exist");
+        for required_token in [
+            "god_nodes",
+            "query_graph",
+            "get_node",
+            "get_neighbors",
+            "StartLine",
+            "EndLine",
+            "rea",
+        ] {
+            assert!(
+                core_rule.contains(required_token),
+                "00-core.md must enforce graphify/rea token `{}` for node-only code reading",
+                required_token
+            );
+        }
+
+        // 2. Skills (`honesty`, `porting-legacy-to-rust`, `updating-project-knowledge`) must enforce god_nodes -> get_node
+        for skill_path in [
+            ".agents/skills/honesty/SKILL.md",
+            ".agents/skills/porting-legacy-to-rust/SKILL.md",
+            ".agents/skills/updating-project-knowledge/SKILL.md",
+        ] {
+            let skill = fs::read_to_string(skill_path).expect("skill file must exist");
+            assert!(
+                skill.lines().count() <= 200,
+                "{} must be <= 200 lines",
+                skill_path
+            );
+            assert!(
+                skill.contains("description: Use when"),
+                "{} must use third-person 'description: Use when...'",
+                skill_path
+            );
+            assert!(
+                skill.contains("god_nodes") && skill.contains("get_node"),
+                "{} must require `god_nodes` and `get_node` node-window workflow",
+                skill_path
+            );
+        }
+
+        // 3. `sync-knowledge.sh` must include legacy-ref/rpcfw AST extraction and curated community labels
+        let sync_script = fs::read_to_string(
+            ".agents/skills/updating-project-knowledge/scripts/sync-knowledge.sh",
+        )
+        .expect("sync-knowledge.sh must exist");
+        assert!(
+            sync_script.contains("legacy-ref/rpcfw")
+                && !sync_script.contains("\"Community \" + str(cid)"),
+            "sync-knowledge.sh must extract legacy-ref/rpcfw AST nodes and use semantic community labels"
+        );
+
+        // 4. If local `graphify-out/graph.json` and `legacy-ref/rpcfw` exist, verify both Rust & Legacy nodes and semantic labels
+        if Path::new("graphify-out/graph.json").is_file() && Path::new("legacy-ref/rpcfw").is_dir()
+        {
+            let graph_json =
+                fs::read_to_string("graphify-out/graph.json").expect("read graph.json failed");
+            for expected_node in ["Amf3Value", "RPCFramework", "UserLogic", "HeroLogic"] {
+                assert!(
+                    graph_json.contains(expected_node),
+                    "graphify-out/graph.json missing required node `{}`",
+                    expected_node
+                );
+            }
+            let report_md = fs::read_to_string("graphify-out/GRAPH_REPORT.md")
+                .expect("read GRAPH_REPORT.md failed");
+            assert!(
+                !report_md.contains("### Community 0 - \"Community 0\""),
+                "graphify-out/GRAPH_REPORT.md still has uncurated placeholder label `Community 0`"
+            );
+        }
+    }
 }

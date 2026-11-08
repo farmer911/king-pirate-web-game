@@ -38,11 +38,14 @@ pub struct PlayerSessionActor {
     pub town_y: u16,
     pub belly_num: i64,
     pub gold_num: i64,
+    pub charge_gold: i64,
+    pub spend_gold_total: i64,
     pub prestige_num: i64,
     pub experience_num: i64,
     pub food_num: i64,
     pub blood_package: i64,
     pub cur_execution: i32,
+    pub pay_reward: u8,
     pub fight_cdtime: u64,
     pub protect_cdtime: u64,
     dirty_columns: BTreeMap<&'static str, i64>,
@@ -65,11 +68,14 @@ impl PlayerSessionActor {
             town_y: 25,
             belly_num: 10_000_000,
             gold_num: 1_000_000,
+            charge_gold: 0,
+            spend_gold_total: 0,
             prestige_num: 0,
             experience_num: 1_000_000,
             food_num: 0,
             blood_package: 0,
             cur_execution: 100_000,
+            pay_reward: 0,
             fight_cdtime: 0,
             protect_cdtime: 0,
             dirty_columns: BTreeMap::new(),
@@ -88,8 +94,10 @@ impl PlayerSessionActor {
         true
     }
 
-    /// Server-authoritative Gold mutation (`OtherUserObj::addGold`, `L551-L562`).
-    /// Prevents client memory scanners (e.g., Cheat Engine) from spending non-existent Gold.
+    /// Server-authoritative Gold mutation (`OtherUserObj::addGold`, `L551-L562`) and
+    /// `UserObj::subGold` -> `UserObj::sumSpendGold` (`legacy-ref/rpcfw/module/user/UserObj.class.php:166-176, 1115-1124`).
+    /// Prevents client memory scanners (e.g., Cheat Engine) from spending non-existent Gold
+    /// and automatically accumulates `spend_gold_total` whenever Gold is spent (`delta < 0`).
     pub fn add_gold(&mut self, delta: i64) -> bool {
         let next = self.gold_num.saturating_add(delta);
         if next < 0 {
@@ -97,6 +105,11 @@ impl PlayerSessionActor {
         }
         self.gold_num = next;
         self.dirty_columns.insert("gold_num", self.gold_num);
+        if delta < 0 {
+            self.spend_gold_total = self.spend_gold_total.saturating_add(-delta);
+            self.dirty_columns
+                .insert("spend_gold_total", self.spend_gold_total);
+        }
         true
     }
 
@@ -108,6 +121,18 @@ impl PlayerSessionActor {
         }
         self.prestige_num = next;
         self.dirty_columns.insert("prestige_num", self.prestige_num);
+        true
+    }
+
+    /// Server-authoritative Experience mutation (`OtherUserObj::addExperience`, `L619-L634`).
+    pub fn add_experience(&mut self, delta: i64) -> bool {
+        let next = self.experience_num.saturating_add(delta);
+        if next < 0 {
+            return false;
+        }
+        self.experience_num = next;
+        self.dirty_columns
+            .insert("experience_num", self.experience_num);
         true
     }
 

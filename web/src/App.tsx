@@ -79,6 +79,17 @@ function RuffleGameCanvas({ sid }: { sid: number }) {
         quality: "high",
         backgroundColor: "#000000",
         wmode: "direct",
+        fontSources: [
+          "/T9NuoYa/assets/fonts/Verdana.ttf",
+          "/T9NuoYa/assets/fonts/Verdana-Bold.ttf",
+          "/T9NuoYa/assets/fonts/Tahoma.ttf",
+          "/T9NuoYa/assets/fonts/Tahoma-Bold.ttf",
+        ],
+        defaultFonts: {
+          sans: ["Verdana", "Tahoma"],
+          serif: ["Verdana", "Tahoma"],
+          monospace: ["Verdana", "Tahoma"],
+        },
         parameters: {
           host: hostName,
           assetPath: originUrl + "/T9NuoYa/assets/",
@@ -90,6 +101,8 @@ function RuffleGameCanvas({ sid }: { sid: number }) {
           swfURL: originUrl + "/T9NuoYa/Main.swf",
           configURL: originUrl + "/T9NuoYa/loadingTips.xml",
           pid: String(sid),
+          js_fun: "kpOpenRecharge",
+          payUrl: originUrl + "/?view=dh",
         },
       });
       return true;
@@ -160,7 +173,7 @@ export function App() {
   const [bloodUname, setBloodUname] = useState<string>("");
   const [logoutConfirmBlood, setLogoutConfirmBlood] = useState<boolean>(false);
 
-  // GM Console states (matching Console.class.php & /admin_loulxgame)
+  // GM Console states (matching Console.class.php & /admin_gm)
   const [gmUname, setGmUname] = useState<string>("");
   const [gmCmd, setGmCmd] = useState<string>("addItem");
   const [gmVal1, setGmVal1] = useState<string>("101101");
@@ -202,6 +215,12 @@ export function App() {
 
   useEffect(() => {
     document.body.className = "body_2";
+    (window as unknown as { kpOpenRecharge?: () => void }).kpOpenRecharge = () => {
+      setSelectedFq("1");
+      setDhRoleHtmlLoaded(true);
+      fetchSession();
+      setModal("dh_exchange");
+    };
     fetchSession().then((data) => {
       const path = window.location.pathname;
       const params = new URLSearchParams(window.location.search);
@@ -224,7 +243,7 @@ export function App() {
         setModal("level_tool");
       } else if (view === "fix" || path.startsWith("/fix")) {
         setModal("fix_tool");
-      } else if (view === "gm" || path.startsWith("/admin_loulxgame")) {
+      } else if (view === "gm" || path.startsWith("/admin_gm")) {
         setModal("gm_tool");
       } else if (view === "member" && data && !data.loggedIn) {
         window.history.replaceState({}, "", "/");
@@ -516,7 +535,7 @@ export function App() {
             }}
           >
             <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
-              <strong>[S{playingServerFq}.LouLx-Game] VUA HẢI TẶC 2023 (SPA)</strong>
+              <strong>[S{playingServerFq}] VUA HẢI TẶC</strong>
               {session.accountName && (
                 <span>
                   Tài khoản: <strong style={{ color: "#fde047" }}>{session.accountName}</strong> (SID:{" "}
@@ -569,7 +588,7 @@ export function App() {
                   setModal("gm_tool");
                 }}
               >
-                GM Tool (Admin LouLx)
+                GM Tool
               </button>
               <button
                 id="btn-hud-fix"
@@ -626,7 +645,7 @@ export function App() {
       <div className="Cx_Nav">
         <div className="DH_Panel float-left">
           <span className="DH_Panel_Badge">PHIÊN BẢN OFFLINE 2023</span>
-          <h1 className="DH_Panel_Title">《VUA HẢI TẶC》 — LOULX GAME</h1>
+          <h1 className="DH_Panel_Title">《VUA HẢI TẶC》</h1>
           <p className="DH_Panel_Sub">
             Tặng 1.000.000.000 Điểm trao đổi • Tạo nhân vật nhận ngay VIP 9, 1.000.000 Vàng, 10.000.000 Beri
           </p>
@@ -921,7 +940,7 @@ export function App() {
                 {/* Display current characters of this account for clarity */}
                 {session.characters.length > 0 && (
                   <div style={{ marginTop: "20px", padding: "12px 16px", background: "#f0f9ff", border: "1px solid #bae6fd", borderRadius: "6px" }}>
-                    <strong className="text-main">Nhân vật đã tạo trong máy chủ S1.LouLx-Game:</strong>
+                    <strong className="text-main">Nhân vật đã tạo trong máy chủ S1.Vua Hải Tặc:</strong>
                     <div style={{ display: "flex", gap: "12px", flexWrap: "wrap", marginTop: "8px" }}>
                       {session.characters.map((ch) => (
                         <div
@@ -1004,7 +1023,7 @@ export function App() {
                       alt="GM Tool"
                     />
                     <div className="text-left">
-                      <strong className="text-big text-main">GM Tool (Admin LouLx)</strong>
+                      <strong className="text-big text-main">GM Tool</strong>
                       <br />
                       <span className="text-small">Thêm Vũ Khí GM, Tướng, Vàng, Beri</span>
                     </div>
@@ -1020,7 +1039,7 @@ export function App() {
       <div className="bg-inverse" id="footer">
         <div className="Navbar text-center">
           <p style={{ margin: 0 }}>
-            VUA HẢI TẶC &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;LOULX GAME
+            VUA HẢI TẶC
           </p>
         </div>
       </div>
@@ -1329,7 +1348,7 @@ export function App() {
                     className="button button-block bg-main text-big"
                     style={{ padding: "16px 20px" }}
                   >
-                    LouLx-Game <span className="badge bg-red">VUA HẢI TẶC</span>
+                    S1.Vua Hải Tặc <span className="badge bg-red">VUA HẢI TẶC</span>
                   </button>
                 </div>
               </div>
@@ -1382,7 +1401,7 @@ export function App() {
                           onChange={() => handleSelectExchangeServer("1")}
                           style={{ marginRight: "6px" }}
                         />
-                        S1.LouLx-Game
+                        S1.Vua Hải Tặc
                       </label>
                     </div>
                   </div>
@@ -1429,7 +1448,7 @@ export function App() {
                           </label>
                         )
                       ) : (
-                        <span className="text-small">Nhấp vào máy chủ S1.LouLx-Game ở trên để tải nhân vật</span>
+                        <span className="text-small">Nhấp vào máy chủ S1.Vua Hải Tặc ở trên để tải nhân vật</span>
                       )}
                     </div>
                   </div>
@@ -1623,7 +1642,7 @@ export function App() {
         </div>
       )}
 
-      {/* 9. LouLx GM Console Modal (/admin_loulxgame & Console.class.php) */}
+      {/* 9. GM Console Modal (/admin_gm & Console.class.php) */}
       {modal === "gm_tool" && (
         <div className="layer-backdrop" style={{ zIndex: 12000 }} onClick={() => setModal(null)}>
           <div
@@ -1632,7 +1651,7 @@ export function App() {
             onClick={(e) => e.stopPropagation()}
           >
             <div className="layer-header">
-              <span>GM Tool — Admin LouLx (Vũ Khí GM, Vàng, Beri, Tướng)</span>
+              <span>GM Tool — Vua Hải Tặc (Vũ Khí GM, Vàng, Beri, Tướng)</span>
               <button className="layer-close" onClick={() => setModal(null)}>
                 ×
               </button>
@@ -1753,9 +1772,8 @@ export function App() {
             </div>
             <div className="layer-body">
               <p>
-                <strong>VUA HẢI TẶC — LOULX GAME</strong>
+                <strong>VUA HẢI TẶC</strong>
               </p>
-              <p>Hỗ trợ trực tuyến và cập nhật phiên bản tại: https://www.loulxgame.com</p>
             </div>
           </div>
         </div>

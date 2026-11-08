@@ -94,6 +94,7 @@ fn handle_ws_client(
     store: Arc<data::DataStore>,
     persist_path: PathBuf,
 ) {
+    let _ = stream.set_nodelay(true);
     if !gateway::accept_websocket(&mut stream) {
         return;
     }
@@ -135,6 +136,7 @@ fn handle_tcp_client(
     store: Arc<data::DataStore>,
     persist_path: PathBuf,
 ) {
+    let _ = stream.set_nodelay(true);
     let mut session = gateway::ConnectionSession::default();
     let mut actor_slot = None;
     let mut recv_buf = Vec::with_capacity(1024);

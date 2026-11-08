@@ -28,6 +28,7 @@ If two instructions ever conflict, the **Priority Order** decides. Nothing else 
 - **R7 Dependencies.** A crate may be used only if it is in `Cargo.toml` and listed in the Decisions table of `REWRITE_PLAN.md`. Never mention a crate in docs that is not in `Cargo.toml`.
 - **R8 Reuse.** Before writing a helper, check the Shared Primitives table in `.agents/skills/porting-legacy-to-rust/SKILL.md`. Add new shared helpers to that table in the same change.
 - **R9 Git.** Commit and push only verified work (R3 passed), only source code, at the end of a phase or when the user asks.
+- **R10 Graphify God-Node & REA MCP Navigation.** When exploring code (`src/`, `web/`, `legacy-ref/rpcfw/`), always start from the `graphify` MCP (`god_nodes` -> `query_graph` / `get_neighbors` -> `get_node`) to resolve the exact node (`Source: <file> L<line>`), then call `read_file` with `StartLine` and `EndLine` scoped to that node's window instead of reading whole files. When inspecting native binaries (`legacy-ref/battle/bin/battle`), use the `rea` MCP (`open_binary`, `search_procedures`, `procedure_pseudo_code`). Fall back to `rg -n` only if `graphify-out/graph.json` or the MCP server is absent on that machine.
 
 ## Which Skill to Load (load only the matching one)
 
@@ -48,3 +49,4 @@ If two instructions ever conflict, the **Priority Order** decides. Nothing else 
 - [ ] R3: I ran `cargo test` after my last edit and pasted the result.
 - [ ] R1/R4: every value and number I added has a `legacy-ref/` citation or a command output.
 - [ ] R5: every hard-coded handler I touched is marked `// STUB:` and unchecked in the plan.
+- [ ] R10: I navigated code via `graphify` (`god_nodes` -> `query_graph` / `get_neighbors` -> `get_node`) and read only node line windows (`StartLine`..`EndLine`).

@@ -1,6 +1,6 @@
 ---
 name: updating-project-knowledge
-description: Use at the end of a phase, or after adding, renaming or deleting a module, rule or skill, to bring GEMINI.md, the plan and the knowledge graph back in sync.
+description: Use when finishing a phase, or after adding, renaming or deleting a module, rule or skill, to bring GEMINI.md, the plan and the knowledge graph back in sync.
 ---
 
 # Updating Project Knowledge
@@ -21,6 +21,6 @@ bash .agents/skills/updating-project-knowledge/scripts/sync-knowledge.sh
 
 The script uses `GRAPHIFY_PYTHON` (default `python3`). If graphify is not installed, skip it and say so.
 
-## Finding Code
+## Finding Code via Graphify Nodes (R10)
 
-Prefer the `graphify` MCP server (`query_graph`, `get_node`, `get_neighbors`) when it is running; otherwise `rg -n` / `grep -n` and read only the matching lines.
+Always navigate via the `graphify` MCP server (`god_nodes` -> `query_graph` / `get_neighbors` -> `get_node`) to get `Source: <file> L<line>`, then read only that node's line window (`StartLine`..`EndLine`). Use the `rea` MCP server for native binary inspection (`legacy-ref/battle/bin/battle`). Fall back to `rg -n` / `grep -n` only if the MCP server is not running on the host.

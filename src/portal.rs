@@ -21,6 +21,36 @@ pub const INITIAL_ACCOUNT_DJ: i64 = 1_000_000_000;
 /// Gold exchange multiplier (`$bili = 10000` in `legacy-ref/www/core/config.php:15`).
 pub const GOLD_EXCHANGE_RATIO: i64 = 10_000;
 
+/// Cumulative recharged Gold (`total_cost` / `rechargeValue`) required for each VIP level `0..=12`
+/// (`legacy-ref/rpcfw/module/user/User4BBpayDao.class.php:41-52`, `client-assets/T9NuoYa/assets/xmls/xmls.txt` `vip.xml`).
+pub const VIP_RECHARGE_THRESHOLDS: [(u8, i64); 13] = [
+    (0, 0),
+    (1, 100),
+    (2, 500),
+    (3, 1_000),
+    (4, 2_000),
+    (5, 5_000),
+    (6, 10_000),
+    (7, 20_000),
+    (8, 50_000),
+    (9, 100_000),
+    (10, 200_000),
+    (11, 500_000),
+    (12, 1_000_000),
+];
+
+/// Compute VIP level (`0..=12`) from cumulative `charge_gold` (`User4BBpayDao.class.php:41-52`).
+pub fn calculate_vip_from_charge_gold(charge_gold: i64) -> u8 {
+    let mut vip = 0;
+    for &(lv, cost) in &VIP_RECHARGE_THRESHOLDS {
+        if cost > charge_gold {
+            break;
+        }
+        vip = lv;
+    }
+    vip
+}
+
 /// Exact 199-level per-step experience table (`$level_up_exp[2..=200]` in `legacy-ref/www/level.php:17-39`).
 pub const LEVEL_STEP_EXP: [i64; 199] = [
     1050, 2800, 5500, 9050, 13350, 18250, 23600, 29400, 35650, 42150, 49000, 56000, 63200, 70600,
@@ -58,7 +88,7 @@ pub fn calculate_all_exp(target_level: usize) -> Option<i64> {
     Some(total_exp)
 }
 
-/// Ensure default `server` row (`S1 - LouLx-Game - VUA HAI TAC`) exists in `DataStore` (`t9-rxhzw-web-schema.sql:65`).
+/// Ensure default `server` row (`S1 - Vua Hai Tac`) exists in `DataStore` (`t9-rxhzw-web-schema.sql:65`).
 pub fn ensure_default_server_seeded(store: &DataStore) {
     if store.select_count("t_server", &[]) == 0 {
         let mut row = RowMap::new();
@@ -186,9 +216,15 @@ const REACT_PORTAL_SHELL_HTML: &str = r#"<!DOCTYPE html>
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
   <meta http-equiv="Pragma" content="no-cache" />
   <meta http-equiv="Expires" content="0" />
-  <title>VUA HAI TAC - LOULX GAME</title>
+  <title>VUA HAI TAC</title>
   <link rel="stylesheet" href="/portal/legacy.css" />
   <script type="text/javascript">
+    if (window.fetch) {
+      const _kpFetch = window.fetch.bind(window);
+      window.fetch = function(input, init) {
+        return _kpFetch(input, Object.assign({ cache: "no-cache" }, init));
+      };
+    }
     window.RufflePlayer = window.RufflePlayer || {};
     window.RufflePlayer.config = {
       publicPath: "/T9NuoYa/ruffle/",
@@ -200,6 +236,17 @@ const REACT_PORTAL_SHELL_HTML: &str = r#"<!DOCTYPE html>
       warnOnUnsupportedContent: false,
       allowScriptAccess: true,
       letterbox: "on",
+      fontSources: [
+        "/T9NuoYa/assets/fonts/Verdana.ttf",
+        "/T9NuoYa/assets/fonts/Verdana-Bold.ttf",
+        "/T9NuoYa/assets/fonts/Tahoma.ttf",
+        "/T9NuoYa/assets/fonts/Tahoma-Bold.ttf"
+      ],
+      defaultFonts: {
+        sans: ["Verdana", "Tahoma"],
+        serif: ["Verdana", "Tahoma"],
+        monospace: ["Verdana", "Tahoma"]
+      },
       socketProxy: [
         { host: window.location.hostname, port: 8002, proxyUrl: "ws://" + window.location.hostname + ":8003" },
         { host: "192.168.1.234", port: 8002, proxyUrl: "ws://" + window.location.hostname + ":8003" },
@@ -303,7 +350,7 @@ pub fn try_handle_portal_route(
         "/api/fix" => Some(handle_fix_api(&form, store, persist_path)),
         "/api/gm/info" => Some(handle_gm_info(store)),
         "/api/gm/execute" => Some(handle_gm_execute(&form, store, persist_path)),
-        "/admin_loulxgame" | "/admin_loulxgame/" => Some(portal_react_shell("gm_tool")),
+        "/admin_gm" | "/admin_gm/" => Some(portal_react_shell("gm_tool")),
         "/core/Cx_Ajax.php" => {
             let action = query
                 .get("Action")
@@ -670,30 +717,48 @@ pub fn handle_dh_ajax(
                 .unwrap_or(0);
 
             let add_gold = dh_num.saturating_mul(GOLD_EXCHANGE_RATIO);
-            let mut updated = 0;
-            if requested_uid > 0 {
-                updated = store.update(
+            let mut target_rows = if requested_uid > 0 {
+                store.select(
                     "t_user",
-                    &[("gold_num", UpdateOp::Inc(add_gold))],
+                    &["uid", "vip", "charge_gold"],
                     &[
                         ("uid", WhereCond::Eq(ColumnValue::Int(requested_uid))),
                         ("pid", WhereCond::Eq(ColumnValue::Int(pid))),
                     ],
-                );
-            }
-            if updated == 0 {
-                updated = store.update(
+                    Some(1),
+                )
+            } else {
+                Vec::new()
+            };
+            if target_rows.is_empty() {
+                target_rows = store.select(
                     "t_user",
-                    &[("gold_num", UpdateOp::Inc(add_gold))],
+                    &["uid", "vip", "charge_gold"],
                     &[("pid", WhereCond::Eq(ColumnValue::Int(pid)))],
+                    Some(1),
                 );
             }
-            if updated == 0 {
+            let Some(u) = target_rows.first() else {
                 return json_ok(
                     r#"{"info":"Kh\u00f4ng t\u00ecm th\u1ea5y nh\u00e2n v\u1eadt trong m\u00e1y ch\u1ee7!","status":"n"}"#.to_string(),
                     vec![],
                 );
-            }
+            };
+            let target_uid = u.get("uid").and_then(|v| v.as_i64()).unwrap_or(0);
+            let old_vip = u.get("vip").and_then(|v| v.as_i64()).unwrap_or(0);
+            let old_charge_gold = u.get("charge_gold").and_then(|v| v.as_i64()).unwrap_or(0);
+            let new_charge_gold = old_charge_gold.saturating_add(add_gold);
+            let new_vip = (calculate_vip_from_charge_gold(new_charge_gold) as i64).max(old_vip);
+
+            store.update(
+                "t_user",
+                &[
+                    ("gold_num", UpdateOp::Inc(add_gold)),
+                    ("charge_gold", UpdateOp::Set(ColumnValue::Int(new_charge_gold))),
+                    ("vip", UpdateOp::Set(ColumnValue::Int(new_vip))),
+                ],
+                &[("uid", WhereCond::Eq(ColumnValue::Int(target_uid)))],
+            );
             store.update(
                 "t_account",
                 &[("dj", UpdateOp::Dec(dh_num))],
@@ -704,7 +769,7 @@ pub fn handle_dh_ajax(
             }
             json_ok(
                 format!(
-                    r#"{{"info":"\u0110\u1ed5i th\u01b0\u1edfng th\u00e0nh c\u00f4ng (+{add_gold} V\u00e0ng)!","status":"y","url":"/member.php"}}"#
+                    r#"{{"info":"\u0110\u1ed5i th\u01b0\u1edfng th\u00e0nh c\u00f4ng (+{add_gold} V\u00e0ng, VIP {new_vip})!","status":"y","url":"/member.php","vip":{new_vip},"charge_gold":{new_charge_gold}}}"#
                 ),
                 vec![],
             )
@@ -798,6 +863,7 @@ pub fn handle_level_api(
         "t_hero",
         &[
             ("level", UpdateOp::Set(ColumnValue::Int(lv as i64))),
+            ("exp", UpdateOp::Set(ColumnValue::Int(0))),
             ("all_exp", UpdateOp::Set(ColumnValue::Int(all_exp))),
         ],
         &[("uid", WhereCond::Eq(ColumnValue::Int(uid)))],
@@ -920,7 +986,7 @@ pub fn handle_fix_api(
     }
 }
 
-/// Handle `GET /api/gm/info` (`[5] GM.bat -> /admin_loulxgame` & `Console.class.php:18-2098`).
+/// Handle `GET /api/gm/info` (`/admin_gm` & `Console.class.php:18-2098`).
 pub fn handle_gm_info(store: &DataStore) -> PortalHttpResponse {
     let users = store.select(
         "t_user",
@@ -959,9 +1025,9 @@ pub fn handle_gm_info(store: &DataStore) -> PortalHttpResponse {
     }
     chars_json.push(']');
 
-    let presets = r#"[{"id":101101,"name":"GM Weapon - Supreme Pirate Blade (+200)"},{"id":102101,"name":"GM Armor - Emperor Coat (+200)"},{"id":103101,"name":"GM Ring - Conquerors Ring (+200)"},{"id":104101,"name":"GM Cloak - Yonko Cloak (+200)"},{"id":105101,"name":"GM Necklace - AllBlue Amulet (+200)"},{"id":106101,"name":"GM Hat - Straw Hat Supreme (+200)"},{"id":60001,"name":"Devil Fruit Chest (Qu\u1ea3 \u00c1c Qu\u1ef7)"}]"#;
+    let presets = r#"[{"id":11609,"name":"GM Weapon - Tinh Nguyen Chien Phu (+200)"},{"id":14609,"name":"GM Armor - Tinh Nguyen Giap (+200)"},{"id":12609,"name":"GM Ring - Tinh Nguyen Nhan (+200)"},{"id":16609,"name":"GM Cloak - Tinh Nguyen PP (+200)"},{"id":13609,"name":"GM Staff - Tinh Nguyen Truong (+200)"},{"id":15609,"name":"GM Hat - Tinh Nguyen Khoi (+200)"},{"id":60001,"name":"Devil Fruit Chest (Qu\u1ea3 \u00c1c Qu\u1ef7)"}]"#;
     let body = format!(
-        r#"{{"status":"y","tool":"LouLx GM Console (Console.class.php)","presets":{presets},"characters":{chars_json}}}"#
+        r#"{{"status":"y","tool":"Vua Hai Tac GM Console (Console.class.php)","presets":{presets},"characters":{chars_json}}}"#
     );
     json_ok(body, vec![])
 }
@@ -981,7 +1047,7 @@ pub fn handle_gm_execute(
     let val1: i64 = form
         .get("val1")
         .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(101101);
+        .unwrap_or(11609);
     let val2: i64 = form
         .get("val2")
         .and_then(|s| s.trim().parse().ok())
@@ -1196,5 +1262,64 @@ mod tests {
         assert_eq!(calculate_all_exp(2), Some(1050));
         assert_eq!(calculate_all_exp(3), Some(3850));
         assert!(calculate_all_exp(200).unwrap() > 1_000_000_000);
+    }
+
+    #[test]
+    fn test_dh_ajax_gold_exchange_updates_charge_gold_and_vip_level() {
+        let store = DataStore::new(SqlDialect::SqliteWal);
+        ensure_default_server_seeded(&store);
+
+        let mut reg_form = BTreeMap::new();
+        reg_form.insert("Uname".to_string(), "nami2026".to_string());
+        reg_form.insert("Upass".to_string(), "secret123".to_string());
+        reg_form.insert("Scode".to_string(), "654321".to_string());
+        let _ = handle_cx_ajax("Register", &reg_form, None, &store, None);
+        let acc = find_account_by_name(&store, "nami2026").unwrap();
+        let pid = acc.get("id").and_then(|v| v.as_i64()).unwrap();
+
+        // Create character with initial VIP = 0 and charge_gold = 0
+        let mut urow = BTreeMap::new();
+        urow.insert("uid".to_string(), ColumnValue::Int(20001));
+        urow.insert("pid".to_string(), ColumnValue::Int(pid));
+        urow.insert("utid".to_string(), ColumnValue::Int(1));
+        urow.insert("uname".to_string(), ColumnValue::Text("Nami".to_string()));
+        urow.insert("level".to_string(), ColumnValue::Int(10));
+        urow.insert("vip".to_string(), ColumnValue::Int(0));
+        urow.insert("gold_num".to_string(), ColumnValue::Int(1_000));
+        urow.insert("charge_gold".to_string(), ColumnValue::Int(0));
+        store.insert_or_update("t_user", "uid", urow, false);
+
+        // Exchange 50 DJ -> +500,000 Gold -> VIP 11 (`vip.xml` level="11" rechargeValue="500000")
+        let mut dh_form = BTreeMap::new();
+        dh_form.insert("FQ".to_string(), "1".to_string());
+        dh_form.insert("Rid".to_string(), "20001".to_string());
+        dh_form.insert("U_DH_Num".to_string(), "50".to_string());
+        let dh_resp = handle_dh_ajax("DHYB", &dh_form, Some("nami2026"), &store, None);
+        let dh_body = String::from_utf8(dh_resp.body).unwrap();
+        assert!(dh_body.contains(r#""status":"y""#), "unexpected dh_body: {dh_body}");
+
+        let rows = store.select(
+            "t_user",
+            &["gold_num", "charge_gold", "vip"],
+            &[("uid", WhereCond::Eq(ColumnValue::Int(20001)))],
+            Some(1),
+        );
+        let u = &rows[0];
+        assert_eq!(u.get("gold_num").and_then(|v| v.as_i64()), Some(501_000));
+        assert_eq!(u.get("charge_gold").and_then(|v| v.as_i64()), Some(500_000));
+        assert_eq!(u.get("vip").and_then(|v| v.as_i64()), Some(11));
+
+        // Exchange another 50 DJ -> total charge_gold = 1,000,000 -> VIP 12 (`vip.xml` level="12" rechargeValue="1000000")
+        let _ = handle_dh_ajax("DHYB", &dh_form, Some("nami2026"), &store, None);
+        let rows2 = store.select(
+            "t_user",
+            &["gold_num", "charge_gold", "vip"],
+            &[("uid", WhereCond::Eq(ColumnValue::Int(20001)))],
+            Some(1),
+        );
+        let u2 = &rows2[0];
+        assert_eq!(u2.get("gold_num").and_then(|v| v.as_i64()), Some(1_001_000));
+        assert_eq!(u2.get("charge_gold").and_then(|v| v.as_i64()), Some(1_000_000));
+        assert_eq!(u2.get("vip").and_then(|v| v.as_i64()), Some(12));
     }
 }

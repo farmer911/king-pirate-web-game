@@ -192,15 +192,16 @@ pub fn rpc_get_random_name(store: &DataStore, num: usize, gender: u8) -> Amf3Val
         if out.len() >= limit {
             break;
         }
-        let used = store.select_count(
+        let mut candidate = base.to_string();
+        let mut suffix = 2u32;
+        while store.select_count(
             "t_user",
-            &[("uname", WhereCond::Eq(ColumnValue::Text(base.to_string())))],
-        );
-        let candidate = if used == 0 {
-            base.to_string()
-        } else {
-            format!("{}{}", base, used + 1)
-        };
+            &[("uname", WhereCond::Eq(ColumnValue::Text(candidate.clone())))],
+        ) > 0
+        {
+            candidate = format!("{base}{suffix}");
+            suffix += 1;
+        }
         out.push(Amf3Value::assoc_map([(
             "name",
             Amf3Value::String(candidate),
@@ -242,6 +243,9 @@ pub fn rpc_create_user(
     row.insert("vip".to_string(), ColumnValue::Int(9));
     row.insert("belly_num".to_string(), ColumnValue::Int(10_000_000));
     row.insert("gold_num".to_string(), ColumnValue::Int(1_000_000));
+    row.insert("charge_gold".to_string(), ColumnValue::Int(0));
+    row.insert("spend_gold_total".to_string(), ColumnValue::Int(0));
+    row.insert("pay_reward".to_string(), ColumnValue::Int(0));
     row.insert("prestige_num".to_string(), ColumnValue::Int(0));
     row.insert("experience_num".to_string(), ColumnValue::Int(1_000_000));
     row.insert("blood_package".to_string(), ColumnValue::Int(0));
@@ -255,6 +259,7 @@ pub fn rpc_create_user(
     hero_row.insert("uid".to_string(), ColumnValue::Int(uid as i64));
     hero_row.insert("htid".to_string(), ColumnValue::Int(master_htid));
     hero_row.insert("level".to_string(), ColumnValue::Int(1));
+    hero_row.insert("exp".to_string(), ColumnValue::Int(0));
     hero_row.insert("all_exp".to_string(), ColumnValue::Int(0));
     hero_row.insert("curr_hp".to_string(), ColumnValue::Int(1000));
     store.insert_or_update("t_hero", "hid", hero_row, false);
@@ -279,6 +284,9 @@ pub fn rpc_user_character_login(
             "level",
             "vip",
             "gold_num",
+            "charge_gold",
+            "spend_gold_total",
+            "pay_reward",
             "belly_num",
             "prestige_num",
             "experience_num",
@@ -310,6 +318,23 @@ pub fn rpc_user_character_login(
     actor.level = row.get("level").and_then(|v| v.as_i64()).unwrap_or(1) as u16;
     actor.vip = row.get("vip").and_then(|v| v.as_i64()).unwrap_or(9) as u8;
     actor.gold_num = row.get("gold_num").and_then(|v| v.as_i64()).unwrap_or(1_000_000);
+    actor.spend_gold_total = row
+        .get("spend_gold_total")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let raw_charge_gold = row.get("charge_gold").and_then(|v| v.as_i64()).unwrap_or(0);
+    // Normalize legacy pre-fix rows that hardcoded `charge_gold = 100_000` with `vip = 9`
+    actor.charge_gold = if raw_charge_gold == 100_000 && actor.vip == 9 {
+        store.update(
+            "t_user",
+            &[("charge_gold", crate::data::UpdateOp::Set(ColumnValue::Int(0)))],
+            &[("uid", WhereCond::Eq(ColumnValue::Int(uid as i64)))],
+        );
+        0
+    } else {
+        raw_charge_gold
+    };
+    actor.pay_reward = row.get("pay_reward").and_then(|v| v.as_i64()).unwrap_or(0) as u8;
     actor.belly_num = row.get("belly_num").and_then(|v| v.as_i64()).unwrap_or(10_000_000);
     actor.prestige_num = row.get("prestige_num").and_then(|v| v.as_i64()).unwrap_or(0);
     actor.experience_num = row
@@ -404,7 +429,10 @@ pub fn rpc_get_user_info(actor: &PlayerSessionActor, now_unix: i32) -> Amf3Value
         ("reward_point", Amf3Value::Integer(0)),
         ("gift_cash", Amf3Value::Integer(0)),
         ("prestige_num", Amf3Value::Integer(actor.prestige_num.min(i32::MAX as i64) as i32)),
-        ("experience_num", Amf3Value::Integer(1_000_000)),
+        (
+            "experience_num",
+            Amf3Value::Integer(actor.experience_num.min(i32::MAX as i64) as i32),
+        ),
         ("food_num", Amf3Value::Integer(0)),
         (
             "blood_package",
@@ -421,7 +449,10 @@ pub fn rpc_get_user_info(actor: &PlayerSessionActor, now_unix: i32) -> Amf3Value
         ("arena_cdtime", Amf3Value::Integer(0)),
         ("practice_last_time", Amf3Value::Integer(0)),
         ("login_time", Amf3Value::Integer(now_unix)),
-        ("charge_gold", Amf3Value::Integer(0)),
+        (
+            "charge_gold",
+            Amf3Value::Integer(actor.charge_gold.min(i32::MAX as i64) as i32),
+        ),
         ("login_type", Amf3Value::String("default".to_string())),
         ("opclient_reward", Amf3Value::Integer(0)),
         ("blueSoul", Amf3Value::Integer(0)),

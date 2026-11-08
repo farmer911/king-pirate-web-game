@@ -132,14 +132,16 @@ impl StaticBtstore {
     }
 
     /// Optionally enrich from `legacy-ref/battle/data/skill.csv` if present on disk.
+    /// Column mapping verified from `CSkillParser::onColumn` (`legacy-ref/battle/bin/battle:0x433504`,
+    /// jump table `0x4edf58`, REA `ev_7b0bbadc8154acb456fc95d3fcd82fe766753da2cb8eb339f7ff0caaeba74688`).
     pub fn load_skills_csv(&mut self, csv_path: &Path) -> usize {
         let Ok(content) = std::fs::read_to_string(csv_path) else {
             return 0;
         };
         let mut count = 0;
         for line in content.lines().skip(2) {
-            let cols: Vec<&str> = line.split(',').collect();
-            if cols.len() < 36 {
+            let cols = parse_csv_line_quoted(line);
+            if cols.len() < 45 {
                 continue;
             }
             let Ok(id) = cols[0].trim().parse::<u32>() else {
@@ -148,22 +150,29 @@ impl StaticBtstore {
             let position_type = cols[4].trim().parse::<u8>().unwrap_or(1);
             let effect_type = cols[16].trim().parse::<u8>().unwrap_or(1);
             let attack_number_type = cols[17].trim().parse::<u8>().unwrap_or(1);
+            let rage_cost = cols[21].trim().parse::<i32>().unwrap_or(0);
             let range_id = cols[22].trim().parse::<u16>().unwrap_or(1);
             let attacker_rage_gain = cols[24].trim().parse::<i32>().unwrap_or(25);
             let defender_rage_gain = cols[27].trim().parse::<i32>().unwrap_or(25);
-            let damage_rate_bp = cols
-                .iter()
-                .skip(30)
-                .take(10)
-                .find_map(|c| c.trim().parse::<u32>().ok().filter(|&v| v >= 100))
-                .unwrap_or(10000);
+            let phys_dmg = cols[38].trim().parse::<u32>().unwrap_or(0);
+            let kill_dmg = cols[41].trim().parse::<u32>().unwrap_or(0);
+            let mag_dmg = cols[44].trim().parse::<u32>().unwrap_or(0);
+            let damage_rate_bp = if phys_dmg > 0 {
+                phys_dmg
+            } else if kill_dmg > 0 {
+                kill_dmg
+            } else if mag_dmg > 0 {
+                mag_dmg
+            } else {
+                10000
+            };
             self.insert_skill(RawSkill {
                 id,
                 position_type,
                 effect_type,
                 attack_number_type,
                 range_id,
-                rage_cost: 0,
+                rage_cost,
                 attacker_rage_gain,
                 defender_rage_gain,
                 damage_rate_bp,
@@ -216,6 +225,220 @@ impl StaticBtstore {
     }
 }
 
+/// Quote-aware CSV line parser matching `CCsvReader::parse<CSkillParser>`
+/// (`legacy-ref/battle/bin/battle:0x434a3c`, REA `ev_7b0bbadc8154acb456fc95d3fcd82fe766753da2cb8eb339f7ff0caaeba74688`).
+pub fn parse_csv_line_quoted(line: &str) -> Vec<String> {
+    let mut cols = Vec::with_capacity(72);
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                if in_quotes && chars.peek() == Some(&'"') {
+                    cur.push('"');
+                    let _ = chars.next();
+                } else {
+                    in_quotes = !in_quotes;
+                }
+            }
+            ',' if !in_quotes => {
+                cols.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(ch),
+        }
+    }
+    cols.push(cur);
+    cols
+}
+
+/// Unserialized PHP value from `legacy-ref/rpcfw/data/btstore/*` (`SimpleBtstore.php:103-148`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum PhpValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(Vec<u8>),
+    Array(Vec<(PhpValue, PhpValue)>),
+}
+
+impl PhpValue {
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::Int(v) => Some(*v),
+            Self::Bool(b) => Some(i64::from(*b)),
+            Self::Str(bytes) => std::str::from_utf8(bytes).ok()?.trim().parse::<i64>().ok(),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(bytes) => std::str::from_utf8(bytes).ok(),
+            _ => None,
+        }
+    }
+
+    pub fn get_int_key(&self, key: i64) -> Option<&PhpValue> {
+        match self {
+            Self::Array(entries) => entries.iter().find_map(|(k, v)| {
+                if k.as_i64() == Some(key) {
+                    Some(v)
+                } else {
+                    None
+                }
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn get_str_key(&self, key: &str) -> Option<&PhpValue> {
+        match self {
+            Self::Array(entries) => entries.iter().find_map(|(k, v)| {
+                if k.as_str() == Some(key) {
+                    Some(v)
+                } else {
+                    None
+                }
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn entries(&self) -> Option<&[(PhpValue, PhpValue)]> {
+        match self {
+            Self::Array(entries) => Some(entries),
+            _ => None,
+        }
+    }
+}
+
+/// Parse PHP `serialize()` format (`a:N:{...}`, `s:N:"...";`, `i:N;`, `d:N;`, `b:N;`, `N;`)
+/// used by all 184 files in `legacy-ref/rpcfw/data/btstore/`.
+pub fn parse_php_serialized(bytes: &[u8]) -> Option<PhpValue> {
+    let mut pos = 0;
+    parse_php_value(bytes, &mut pos)
+}
+
+/// Load and unserialize a static table from `legacy-ref/rpcfw/data/btstore/<name>`.
+pub fn load_btstore_table(name: &str) -> Option<PhpValue> {
+    let path = Path::new("legacy-ref/rpcfw/data/btstore").join(name);
+    let bytes = std::fs::read(path).ok()?;
+    parse_php_serialized(&bytes)
+}
+
+fn parse_php_value(bytes: &[u8], pos: &mut usize) -> Option<PhpValue> {
+    if *pos >= bytes.len() {
+        return None;
+    }
+    match bytes[*pos] {
+        b'N' => {
+            if bytes.get(*pos + 1) != Some(&b';') {
+                return None;
+            }
+            *pos += 2;
+            Some(PhpValue::Null)
+        }
+        b'b' => {
+            if bytes.get(*pos + 1) != Some(&b':') {
+                return None;
+            }
+            *pos += 2;
+            let semi = find_byte(bytes, *pos, b';')?;
+            let val = std::str::from_utf8(&bytes[*pos..semi]).ok()?.trim() != "0";
+            *pos = semi + 1;
+            Some(PhpValue::Bool(val))
+        }
+        b'i' => {
+            if bytes.get(*pos + 1) != Some(&b':') {
+                return None;
+            }
+            *pos += 2;
+            let semi = find_byte(bytes, *pos, b';')?;
+            let val = std::str::from_utf8(&bytes[*pos..semi])
+                .ok()?
+                .trim()
+                .parse::<i64>()
+                .ok()?;
+            *pos = semi + 1;
+            Some(PhpValue::Int(val))
+        }
+        b'd' => {
+            if bytes.get(*pos + 1) != Some(&b':') {
+                return None;
+            }
+            *pos += 2;
+            let semi = find_byte(bytes, *pos, b';')?;
+            let val = std::str::from_utf8(&bytes[*pos..semi])
+                .ok()?
+                .trim()
+                .parse::<f64>()
+                .ok()?;
+            *pos = semi + 1;
+            Some(PhpValue::Float(val))
+        }
+        b's' => {
+            if bytes.get(*pos + 1) != Some(&b':') {
+                return None;
+            }
+            *pos += 2;
+            let colon = find_byte(bytes, *pos, b':')?;
+            let byte_len = std::str::from_utf8(&bytes[*pos..colon])
+                .ok()?
+                .trim()
+                .parse::<usize>()
+                .ok()?;
+            if bytes.get(colon + 1) != Some(&b'"') {
+                return None;
+            }
+            let start = colon + 2;
+            let end = start.checked_add(byte_len)?;
+            if bytes.get(end) != Some(&b'"') || bytes.get(end + 1) != Some(&b';') {
+                return None;
+            }
+            let s = bytes[start..end].to_vec();
+            *pos = end + 2;
+            Some(PhpValue::Str(s))
+        }
+        b'a' => {
+            if bytes.get(*pos + 1) != Some(&b':') {
+                return None;
+            }
+            *pos += 2;
+            let colon = find_byte(bytes, *pos, b':')?;
+            let count = std::str::from_utf8(&bytes[*pos..colon])
+                .ok()?
+                .trim()
+                .parse::<usize>()
+                .ok()?;
+            if bytes.get(colon + 1) != Some(&b'{') {
+                return None;
+            }
+            *pos = colon + 2;
+            let mut entries = Vec::with_capacity(count.min(4096));
+            for _ in 0..count {
+                let k = parse_php_value(bytes, pos)?;
+                let v = parse_php_value(bytes, pos)?;
+                entries.push((k, v));
+            }
+            if bytes.get(*pos) != Some(&b'}') {
+                return None;
+            }
+            *pos += 1;
+            Some(PhpValue::Array(entries))
+        }
+        _ => None,
+    }
+}
+
+fn find_byte(bytes: &[u8], start: usize, needle: u8) -> Option<usize> {
+    bytes[start..]
+        .iter()
+        .position(|&b| b == needle)
+        .map(|i| start + i)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,6 +459,36 @@ mod tests {
         if csv_path.exists() {
             let loaded = store.load_skills_csv(csv_path);
             assert!(loaded > 1000);
+            // `CSkillParser::onColumn` (`legacy-ref/battle/bin/battle:0x433504`, jump table `0x4edf58`,
+            // REA `ev_7b0bbadc8154acb456fc95d3fcd82fe766753da2cb8eb339f7ff0caaeba74688`):
+            // Col 38 (0-based quote-aware) is `mPhysicalDamageRatio` (`13000` for skill `10001`),
+            // Col 41 is `mKillDamageRatio` (`21875` for skill `10002`).
+            let s10001 = store.get_skill(10001).expect("skill 10001 missing");
+            assert_eq!(s10001.damage_rate_bp, 13000);
+            let s10002 = store.get_skill(10002).expect("skill 10002 missing");
+            assert_eq!(s10002.damage_rate_bp, 21875);
+        }
+
+        if Path::new("legacy-ref/rpcfw/data/btstore/FESTIVALMALL").exists() {
+            let fmall = load_btstore_table("FESTIVALMALL").expect("FESTIVALMALL parse failed");
+            let items = fmall
+                .get_int_key(1)
+                .and_then(|v| v.get_str_key("festival_exchangeitems"))
+                .expect("missing festival_exchangeitems");
+            assert_eq!(items.get_int_key(70751).and_then(|v| v.as_i64()), Some(8888));
+            assert!(items.entries().map_or(0, |e| e.len()) >= 150);
+
+            let g_reward = load_btstore_table("GROW_REWARD").expect("GROW_REWARD parse failed");
+            assert_eq!(g_reward.get_int_key(0).and_then(|v| v.as_i64()), Some(500));
+
+            let active_p = load_btstore_table("ACTIVE_PRIZE").expect("ACTIVE_PRIZE parse failed");
+            assert_eq!(
+                active_p
+                    .get_int_key(0)
+                    .and_then(|v| v.get_str_key("prize_id"))
+                    .and_then(|v| v.as_i64()),
+                Some(1001)
+            );
         }
     }
 }
